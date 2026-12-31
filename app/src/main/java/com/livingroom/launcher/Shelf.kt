@@ -6,7 +6,7 @@ import android.content.Intent
 import android.net.Uri
 import android.util.Log
 
-/** One Continue Watching entry from ShaddaiTV's home shelf provider. */
+/** One Continue Watching or recently added entry from ShaddaiTV's home shelf provider. */
 data class ShelfItem(
     val itemId: String,
     val showId: String,
@@ -20,9 +20,12 @@ data class ShelfItem(
     val backdropUrl: String?,
     val stillUrl: String?,
     val pkg: String,
+    /** Recently added rather than part-watched: opens its page instead of resuming. */
+    val isNew: Boolean = false,
 ) {
-    /** Resume playback in ShaddaiTV at the saved position. */
-    fun resumeIntent(): Intent = shaddai(pkg, "com.github.damontecres.wholphin.PLAYBACK").putExtra("itemId", itemId).putExtra("position", positionMs)
+    /** Resume playback in ShaddaiTV at the saved position, or from [fromMs]. */
+    fun resumeIntent(fromMs: Long = positionMs): Intent =
+        shaddai(pkg, "com.github.damontecres.wholphin.PLAYBACK").putExtra("itemId", itemId).putExtra("position", fromMs)
 
     /** Open the show (or movie) page in ShaddaiTV. */
     fun detailsIntent(): Intent = shaddai(pkg, Intent.ACTION_VIEW).putExtra("itemId", showId)
@@ -38,14 +41,27 @@ private fun shaddai(
     .setComponent(ComponentName(pkg, "com.github.damontecres.wholphin.MainActivity"))
     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
 
-/** Reads Continue Watching from the installed ShaddaiTV build. Blocking network call: run off the main thread. */
-fun loadShelf(context: Context): List<ShelfItem> {
+/** Opens search in whichever ShaddaiTV build is installed. */
+fun searchIntent(context: Context): Intent? =
+    SHADDAI_TV_PACKAGES
+        .firstOrNull { context.packageManager.getLeanbackLaunchIntentForPackage(it) != null }
+        ?.let { shaddai(it, Intent.ACTION_SEARCH) }
+
+/**
+ * Reads a shelf ("continue" or "latest") from the installed ShaddaiTV build. Blocking network call: run off the main thread.
+ * ShaddaiTV builds from before "latest" existed answer it with Continue Watching, marked by the missing "section" column.
+ */
+fun loadShelf(
+    context: Context,
+    section: String,
+): List<ShelfItem> {
     for (pkg in SHADDAI_TV_PACKAGES) {
-        val uri = Uri.parse("content://$pkg.shelf/continue")
+        val uri = Uri.parse("content://$pkg.shelf/$section")
         try {
             context.contentResolver.query(uri, null, null, null, null)?.use { c ->
                 fun str(col: String) = c.getColumnIndex(col).takeIf { it >= 0 && !c.isNull(it) }?.let(c::getString)
                 fun int(col: String) = c.getColumnIndex(col).takeIf { it >= 0 && !c.isNull(it) }?.let(c::getInt)
+                if (section != "continue" && c.getColumnIndex("section") < 0) return emptyList()
                 val items = mutableListOf<ShelfItem>()
                 while (c.moveToNext()) {
                     items +=
@@ -62,6 +78,7 @@ fun loadShelf(context: Context): List<ShelfItem> {
                             backdropUrl = str("backdrop_url"),
                             stillUrl = str("still_url"),
                             pkg = pkg,
+                            isNew = section == "latest",
                         )
                 }
                 return items

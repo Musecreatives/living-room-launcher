@@ -1,21 +1,30 @@
 package com.livingroom.launcher
 
 import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
 import android.text.format.DateFormat
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.focusGroup
+import androidx.compose.foundation.gestures.BringIntoViewSpec
+import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
@@ -27,13 +36,18 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -42,17 +56,17 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
@@ -60,20 +74,15 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.tv.material3.Border
-import androidx.tv.material3.Card
-import androidx.tv.material3.CardDefaults
 import androidx.tv.material3.ClickableSurfaceDefaults
-import androidx.tv.material3.Glow
 import androidx.tv.material3.Icon
 import androidx.tv.material3.Surface
 import androidx.tv.material3.Text
@@ -81,56 +90,68 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.util.Date
 import kotlin.math.abs
-
-private val Gutter = 80.dp
-private val TileShape = RoundedCornerShape(14.dp)
-private val Pill = RoundedCornerShape(50)
-private val GlassFill = Color.White.copy(alpha = .08f)
-private val GlassEdge = Color.White.copy(alpha = .16f)
 
 private const val DOCK_SIZE = 6
 private const val GRID_COLUMNS = 6
+private const val SLIDE_MS = 9_000L
+private const val AMBIENT_AFTER_MS = 4 * 60_000L
 
-private enum class Panel { None, Weather, Notes }
+private enum class Panel { None, Weather, Notes, Controls }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun HomeScreen(
-    apps: List<AppEntry>?,
-    shelf: List<ShelfItem>,
-    weather: List<CityWeather>,
+    state: HomeState,
     notes: List<Note>,
     nowPlaying: NowPlaying?,
-    onOpen: (AppEntry) -> Unit,
-    onIntent: (Intent) -> Unit,
-    onReorder: (List<String>) -> Unit,
+    actions: HomeActions,
 ) {
+    val context = LocalContext.current
     var focusedApp by remember { mutableStateOf<AppEntry?>(null) }
-    var selected by remember(shelf) { mutableStateOf(shelf.firstOrNull()) }
     var panel by remember { mutableStateOf(Panel.None) }
-    // Move mode: long-press OK on a tile, then the D-pad shifts it and OK drops it
+    var appMenu by remember { mutableStateOf<AppEntry?>(null) }
+    var itemMenu by remember { mutableStateOf<ShelfItem?>(null) }
+    // Move mode: chosen from a tile's menu, then the D-pad shifts it and OK drops it
     var moving by remember { mutableStateOf<String?>(null) }
     var dropPending by remember { mutableStateOf(false) }
     var refocusToggle by remember { mutableStateOf(false) }
+    // Set when a menu choice takes the focused tile away (hidden, or moved in or out of the dock)
+    var refocusDock by remember { mutableStateOf(false) }
+    // True while focus is on the first screen (widgets, hero, dock); false in the rows and All apps below
+    var onTop by remember { mutableStateOf(true) }
     val scroll = rememberScrollState()
     val scope = rememberCoroutineScope()
     val firstDock = remember { FocusRequester() }
+    val heroButton = remember { FocusRequester() }
     val reduce = reduceMotion()
-    // Back closes an open panel; otherwise it returns focus to the dock from anywhere (widgets, shelf, All apps)
-    BackHandler {
-        if (moving != null) {
-            moving = null
-        } else if (panel != Panel.None) {
-            panel = Panel.None
-        } else {
-            scope.launch { scroll.animateScrollTo(0) }
-            runCatching { firstDock.requestFocus() }
-        }
+
+    fun toTop() {
+        onTop = true
+        scope.launch { scroll.animateScrollTo(0) }
     }
 
-    val all = apps.orEmpty()
-    val dock = remember(all) { all.filter { it.key in DOCK }.take(DOCK_SIZE) }
+    fun goHome() {
+        panel = Panel.None
+        appMenu = null
+        itemMenu = null
+        moving = null
+        toTop()
+        runCatching { firstDock.requestFocus() }
+    }
+    // Back closes whatever is open; otherwise it returns to the dock from anywhere
+    BackHandler {
+        when {
+            moving != null -> moving = null
+            panel != Panel.None -> panel = Panel.None
+            else -> goHome()
+        }
+    }
+    LaunchedEffect(state.homePresses) { if (state.homePresses > 0) goHome() }
+
+    val all = state.apps.orEmpty()
+    val installedDock = remember(all, state.dockKeys) { (state.dockKeys ?: DOCK).filter { k -> all.any { it.key == k } }.take(DOCK_SIZE) }
+    val dock = remember(all, installedDock) { all.filter { it.key in installedDock } }
     val rest = remember(all, dock) { all - dock.toSet() }
 
     // Moves the tile one step (or a grid row) within its own list; the dock only moves sideways
@@ -142,17 +163,69 @@ fun HomeScreen(
         val j = i + step
         if (i < 0 || j !in list.indices || !list[j].movable || (inDock && abs(step) > 1)) return
         list.add(j, list.removeAt(i))
-        onReorder((if (inDock) list + rest else dock + list).map { it.key })
+        actions.reorder((if (inDock) list + rest else dock + list).map { it.key })
     }
 
+    // Top shelf: part-watched first, then what's new
+    val hero = remember(state.shelf, state.latest) { state.shelf.take(5) + state.latest.filter { n -> state.shelf.none { it.showId == n.showId } }.take(3) }
+    var heroIndex by remember(hero) { mutableIntStateOf(0) }
+    var rowItem by remember(state.shelf, state.latest) { mutableStateOf<ShelfItem?>(null) }
+    val item = hero.getOrNull(heroIndex)
     val appMode = focusedApp?.let { it.key !in SHADDAI_TV_PACKAGES } ?: false
-    val item = selected ?: shelf.firstOrNull()
+    var heroFocused by remember { mutableStateOf(false) }
+
+    // Turns by itself only while the dock has focus: never while someone is reading towards a button
+    LaunchedEffect(hero, heroFocused, appMode, onTop, state.resumed, state.ambient, reduce) {
+        if (hero.size < 2 || heroFocused || appMode || !onTop || !state.resumed || state.ambient || reduce) return@LaunchedEffect
+        while (true) {
+            delay(SLIDE_MS)
+            val next = (heroIndex + 1) % hero.size
+            withContext(Dispatchers.IO) { loadImage(hero[next].backdropUrl) } // warm the cache so the turn is one clean fade
+            heroIndex = next
+        }
+    }
+    val busy = panel != Panel.None || appMenu != null || itemMenu != null || moving != null
+    LaunchedEffect(state.lastInput, state.resumed, busy) {
+        if (!state.resumed || busy) return@LaunchedEffect
+        delay(AMBIENT_AFTER_MS)
+        state.ambient = true
+    }
+
     val backdrop = rememberImage(item?.backdropUrl)
-    val wallSource = if (appMode) focusedApp?.banner else backdrop
+    val rowBackdrop = rememberImage(rowItem?.backdropUrl)
+    val wallSource = if (appMode) focusedApp?.banner else if (!onTop && rowBackdrop != null) rowBackdrop else backdrop
     // Blur off the main thread so rapid D-pad moves stay smooth; the old wallpaper stays until the new one is ready
     val wall by produceState<ImageBitmap?>(null, wallSource) {
-        wallSource?.let { src -> value = withContext(Dispatchers.Default) { blurred(src.asAndroidBitmap()).asImageBitmap() } }
+        wallSource?.let { src -> value = withContext(Dispatchers.Default) { blurred(src.asAndroidBitmap(), if (appMode) 4 else 32).asImageBitmap() } }
     }
+
+    val density = LocalDensity.current
+    // The page snaps: the first screen is always at rest at the top, rows below sit a third of the way down
+    val pageSpec =
+        remember {
+            object : BringIntoViewSpec {
+                override fun calculateScrollDistance(
+                    offset: Float,
+                    size: Float,
+                    containerSize: Float,
+                ) = if (onTop) 0f else offset - containerSize * .3f
+            }
+        }
+    val rowSpec =
+        remember(density) {
+            val edge = with(density) { Gutter.toPx() }
+            object : BringIntoViewSpec {
+                override fun calculateScrollDistance(
+                    offset: Float,
+                    size: Float,
+                    containerSize: Float,
+                ) = when {
+                    offset < edge -> offset - edge
+                    offset + size > containerSize - edge -> offset + size - (containerSize - edge)
+                    else -> 0f
+                }
+            }
+        }
 
     BoxWithConstraints(
         Modifier.fillMaxSize().background(Ink0).onPreviewKeyEvent { e ->
@@ -163,7 +236,7 @@ fun HomeScreen(
                 Key.DirectionRight -> if (down) move(1)
                 Key.DirectionUp -> if (down) move(-GRID_COLUMNS)
                 Key.DirectionDown -> if (down) move(GRID_COLUMNS)
-                // Drop on the release of a fresh press; the release of the long-press that started the move is ignored
+                // Drop on the release of a fresh press; the release of the press that chose "Move" is ignored
                 Key.DirectionCenter, Key.Enter ->
                     if (down && e.nativeKeyEvent.repeatCount == 0) {
                         dropPending = true
@@ -177,118 +250,187 @@ fun HomeScreen(
         },
     ) {
         val screen = maxHeight
+        val fadeDistance = with(density) { 260.dp.toPx() }
         Crossfade(wall, animationSpec = tween(if (reduce) 0 else 600), label = "wall") { w ->
-            if (w != null) Image(w, null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize().alpha(.55f))
+            if (w != null) Image(w, null, contentScale = ContentScale.Crop, alpha = .45f, modifier = Modifier.fillMaxSize())
         }
-        Column(Modifier.fillMaxSize().verticalScroll(scroll)) {
-            Box(Modifier.fillMaxWidth().height(screen)) {
-                if (!appMode && backdrop != null) {
-                    Image(
-                        backdrop,
-                        null,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.align(Alignment.TopEnd).fillMaxWidth(.7f).fillMaxHeight(.72f),
-                    )
-                }
-                // Scrims keep text readable over any artwork
-                Box(
-                    Modifier.fillMaxSize().background(
-                        Brush.horizontalGradient(0f to Ink0.copy(alpha = .94f), .42f to Ink0.copy(alpha = .6f), .72f to Color.Transparent),
-                    ),
-                )
-                Box(Modifier.fillMaxSize().background(Brush.verticalGradient(.4f to Color.Transparent, .72f to Ink0.copy(alpha = .8f), 1f to Ink0)))
+        // Edge-to-edge artwork behind the first screen; it stays put and fades as the page scrolls away
+        Box(Modifier.fillMaxSize().graphicsLayer { alpha = 1f - (scroll.value / fadeDistance).coerceIn(0f, 1f) }) {
+            Crossfade(if (appMode) null else backdrop, animationSpec = tween(if (reduce) 0 else 900), label = "hero") { art ->
+                if (art != null) Image(art, null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+            }
+            // Scrims keep text readable over any artwork
+            Box(Modifier.fillMaxSize().background(Brush.horizontalGradient(0f to Ink0.copy(alpha = .82f), .4f to Ink0.copy(alpha = .45f), .7f to Color.Transparent)))
+            Box(Modifier.fillMaxSize().background(Brush.verticalGradient(0f to Ink0.copy(alpha = .5f), .2f to Color.Transparent, .5f to Color.Transparent, 1f to Ink0.copy(alpha = .92f))))
+        }
 
-                if (appMode) {
-                    AppShelf(focusedApp!!, Modifier.padding(start = Gutter, top = 100.dp))
-                } else {
-                    ShaddaiShelf(
-                        item = item,
-                        onResume = { item?.let { onIntent(it.resumeIntent()) } },
-                        onEpisodes = { item?.let { onIntent(it.detailsIntent()) } },
-                        onFocus = { focusedApp = null },
-                        modifier = Modifier.padding(start = Gutter, top = 40.dp),
-                    )
-                    if (shelf.isNotEmpty()) {
-                        ContinueRow(
-                            items = shelf,
-                            onFocus = {
-                                focusedApp = null
-                                selected = it
-                            },
-                            onOpen = { onIntent(it.resumeIntent()) },
-                            modifier = Modifier.padding(start = Gutter, top = screen * .5f),
-                        )
-                    }
-                }
-
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterHorizontally),
-                    modifier =
-                        Modifier
-                            .align(Alignment.BottomCenter)
-                            .padding(start = Gutter, end = Gutter, bottom = 18.dp)
-                            .fillMaxWidth()
-                            .background(GlassFill, RoundedCornerShape(28.dp))
-                            .border(1.dp, GlassEdge, RoundedCornerShape(28.dp))
-                            .padding(top = 18.dp, bottom = 8.dp, start = 20.dp, end = 20.dp),
-                ) {
-                    dock.forEachIndexed { i, app ->
-                        key(app.key) {
-                            Tile(
-                                app = app,
-                                width = 160.dp,
-                                showLabel = true,
+        CompositionLocalProvider(LocalBringIntoViewSpec provides pageSpec) {
+            Column(Modifier.fillMaxSize().verticalScroll(scroll)) {
+                Box(Modifier.fillMaxWidth().height(screen).graphicsLayer { alpha = 1f - (scroll.value / fadeDistance).coerceIn(0f, 1f) }) {
+                    Image(painterResource(R.drawable.shaddaitv_lockup), "ShaddaiTV", modifier = Modifier.padding(start = Gutter, top = 38.dp).height(28.dp))
+                    Box(Modifier.align(Alignment.BottomStart).padding(start = Gutter, end = Gutter, bottom = 194.dp).onFocusChanged { heroFocused = it.hasFocus }) {
+                        if (appMode) {
+                            AppShelf(focusedApp!!)
+                        } else {
+                            Hero(
+                                item = item,
+                                state = state,
+                                actions = actions,
+                                button = heroButton,
                                 onFocus = {
-                                    focusedApp = app
-                                    scope.launch { scroll.animateScrollTo(0) }
+                                    focusedApp = null
+                                    toTop()
                                 },
-                                onClick = { onOpen(app) },
-                                onLongClick = if (app.movable) ({ moving = app.key }) else null,
-                                moving = moving == app.key,
-                                modifier = if (i == 0) Modifier.focusRequester(firstDock) else Modifier,
                             )
                         }
                     }
+                    if (!appMode && hero.size > 1) {
+                        Dots(hero.size, heroIndex, Modifier.align(Alignment.BottomEnd).padding(end = Gutter, bottom = 206.dp))
+                    }
+
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(20.dp),
+                        modifier =
+                            Modifier
+                                .align(Alignment.BottomCenter)
+                                .padding(bottom = 20.dp)
+                                .background(GlassFill, RoundedCornerShape(32.dp))
+                                .border(1.dp, GlassEdge, RoundedCornerShape(32.dp))
+                                .padding(start = 28.dp, end = 28.dp, top = 22.dp, bottom = 12.dp)
+                                .focusRestorer(firstDock)
+                                .focusGroup(),
+                    ) {
+                        dock.forEachIndexed { i, app ->
+                            key(app.key) {
+                                Tile(
+                                    app = app,
+                                    width = 164.dp,
+                                    onFocus = {
+                                        focusedApp = app
+                                        rowItem = null
+                                        toTop()
+                                    },
+                                    onClick = { actions.open(app) },
+                                    onLongClick = { appMenu = app },
+                                    moving = moving == app.key,
+                                    cardModifier =
+                                        Modifier
+                                            .then(if (i == 0) Modifier.focusRequester(firstDock) else Modifier)
+                                            // Up from ShaddaiTV goes to its buttons, not across to the clock
+                                            .then(if (app.key in SHADDAI_TV_PACKAGES) Modifier.focusProperties { up = heroButton } else Modifier),
+                                )
+                            }
+                        }
+                    }
                 }
+
+                val below: () -> Unit = {
+                    onTop = false
+                    focusedApp = null
+                }
+                CompositionLocalProvider(LocalBringIntoViewSpec provides rowSpec) {
+                    MediaRow(stringResource(R.string.continue_watching), state.shelf, 268.dp, 16f / 9f, { below(); rowItem = it }, { actions.launch(it.resumeIntent()) }, { itemMenu = it })
+                    MediaRow(stringResource(R.string.new_in_library), state.latest, 158.dp, 2f / 3f, { below(); rowItem = it }, { actions.launch(it.detailsIntent()) }, null)
+                }
+                AllApps(
+                    apps = rest,
+                    onFocus = {
+                        below()
+                        rowItem = null
+                    },
+                    onOpen = {
+                        if (it.launch.action == ACTION_TOGGLE_HIDDEN) refocusToggle = true
+                        actions.open(it)
+                    },
+                    onLongClick = { appMenu = it },
+                    moving = moving,
+                    refocusToggle = refocusToggle,
+                    onRefocused = { refocusToggle = false },
+                )
             }
-            AllApps(
-                rest,
-                onFocus = { focusedApp = it },
-                onOpen = {
-                    if (it.launch.action == ACTION_TOGGLE_HIDDEN) refocusToggle = true
-                    onOpen(it)
-                },
-                onLongClick = { moving = it.key },
-                moving = moving,
-                refocusToggle = refocusToggle,
-                onRefocused = { refocusToggle = false },
-            )
         }
 
-        val widgetsAlpha by animateFloatAsState(if (scroll.value > 120) 0f else 1f, tween(if (reduce) 0 else 300), label = "widgets")
+        val scrolledAway by remember { derivedStateOf { scroll.value > 120 } }
+        val widgetsAlpha by animateFloatAsState(if (scrolledAway) 0f else 1f, tween(if (reduce) 0 else 250), label = "widgets")
         Widgets(
-            weather = weather,
+            state = state,
             notes = notes,
             nowPlaying = nowPlaying,
             onToggle = { panel = if (panel == it) Panel.None else it },
-            onFocus = { scope.launch { scroll.animateScrollTo(0) } },
-            modifier = Modifier.align(Alignment.TopEnd).padding(top = 32.dp, end = Gutter).alpha(widgetsAlpha),
+            onFocus = ::toTop,
+            modifier = Modifier.align(Alignment.TopEnd).padding(top = 32.dp, end = Gutter).graphicsLayer { alpha = widgetsAlpha },
         )
         if (moving != null) {
-            Text(
+            Label(
                 "Move with the arrow keys, press OK to drop",
-                fontFamily = Manrope,
-                fontWeight = FontWeight.Bold,
-                fontSize = 16.sp,
+                17.sp,
+                Modifier.align(Alignment.TopCenter).padding(top = 96.dp).background(Fg, Pill).padding(horizontal = 22.dp, vertical = 10.dp),
                 color = Ink0,
-                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 165.dp).background(Fg, Pill).padding(horizontal = 20.dp, vertical = 9.dp),
             )
         }
         when (panel) {
-            Panel.Weather -> WeatherPanel(weather, Modifier.align(Alignment.TopEnd).padding(top = 88.dp, end = Gutter))
+            Panel.Weather -> WeatherPanel(state.weather, Modifier.align(Alignment.TopEnd).padding(top = 88.dp, end = Gutter))
             Panel.Notes -> NotesPanel(notes, Modifier.align(Alignment.TopEnd).padding(top = 88.dp, end = Gutter))
+            Panel.Controls -> ControlCentre(state, actions) { panel = Panel.None }
             Panel.None -> {}
         }
+        AnimatedVisibility(state.ambient, enter = fadeIn(tween(if (reduce) 0 else 1200)), exit = fadeOut(tween(if (reduce) 0 else 250))) {
+            Ambient(remember(hero, state.latest) { (hero + state.latest).filter { it.backdropUrl != null }.distinctBy { it.backdropUrl } }, state.weather.firstOrNull())
+        }
+    }
+
+    appMenu?.let { app ->
+        val inDock = app.key in installedDock
+        OptionsMenu(
+            title = app.label,
+            subtitle = if (app.movable && !inDock && installedDock.size >= DOCK_SIZE) "The Dock is full. Remove an app from it to add this one." else null,
+            onDismiss = { appMenu = null },
+            options =
+                buildList {
+                    add(MenuOption(context.getString(R.string.open)) { actions.open(app) })
+                    if (app.movable) {
+                        add(MenuOption(context.getString(R.string.move)) { moving = app.key })
+                        if (inDock) {
+                            add(
+                                MenuOption(context.getString(R.string.remove_from_dock)) {
+                                    refocusDock = true
+                                    actions.setDock(installedDock - app.key)
+                                },
+                            )
+                        } else if (installedDock.size < DOCK_SIZE) {
+                            add(
+                                MenuOption(context.getString(R.string.add_to_dock)) {
+                                    refocusDock = true
+                                    actions.reorder((dock.map { it.key } + app.key + rest.map { it.key }).distinct())
+                                    actions.setDock(installedDock + app.key)
+                                },
+                            )
+                        }
+                        add(
+                            MenuOption(context.getString(if (app.hidden) R.string.unhide else R.string.hide)) {
+                                refocusDock = true
+                                actions.setHidden(app.key, !app.hidden)
+                            },
+                        )
+                        val page = Uri.fromParts("package", app.key, null)
+                        add(MenuOption(context.getString(R.string.app_info)) { actions.launch(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, page)) })
+                        if (!app.system) add(MenuOption(context.getString(R.string.uninstall)) { actions.launch(Intent(Intent.ACTION_DELETE, page)) })
+                    }
+                },
+        )
+    }
+    itemMenu?.let { entry ->
+        OptionsMenu(
+            title = entry.title,
+            subtitle = listOfNotNull(entry.episodeLine, entry.episodeTitle).joinToString(" · ").ifEmpty { null },
+            onDismiss = { itemMenu = null },
+            options =
+                listOf(
+                    MenuOption(context.getString(R.string.resume)) { actions.launch(entry.resumeIntent()) },
+                    MenuOption(context.getString(R.string.from_beginning)) { actions.launch(entry.resumeIntent(fromMs = 0)) },
+                    MenuOption(context.getString(R.string.go_to_page)) { actions.launch(entry.detailsIntent()) },
+                ),
+        )
     }
 
     LaunchedEffect(dock.isNotEmpty()) {
@@ -297,113 +439,132 @@ fun HomeScreen(
             runCatching { firstDock.requestFocus() }
         }
     }
+    LaunchedEffect(all, installedDock) {
+        if (refocusDock) {
+            refocusDock = false
+            withFrameNanos { }
+            goHome()
+        }
+    }
 }
 
 @Composable
-private fun ShaddaiShelf(
+private fun Hero(
     item: ShelfItem?,
-    onResume: () -> Unit,
-    onEpisodes: () -> Unit,
+    state: HomeState,
+    actions: HomeActions,
+    button: FocusRequester,
     onFocus: () -> Unit,
-    modifier: Modifier,
 ) {
-    Column(modifier.widthIn(max = 640.dp)) {
-        Image(painterResource(R.drawable.shaddaitv_lockup), "ShaddaiTV", modifier = Modifier.height(30.dp))
+    val context = LocalContext.current
+    Column(Modifier.widthIn(max = 640.dp)) {
         if (item == null) {
-            Text("Nothing to resume", fontFamily = Manrope, fontWeight = FontWeight.ExtraBold, fontSize = 48.sp, color = Fg, modifier = Modifier.padding(top = 22.dp))
-            Text(
-                "Start something in ShaddaiTV and it appears here.",
-                fontFamily = Manrope,
-                fontWeight = FontWeight.Medium,
-                fontSize = 18.sp,
+            if (!state.shelfLoaded) return@Column // still asking the server; say nothing rather than flash a message
+            val offline = state.server == Server.Offline
+            Label(if (offline) "Can't reach your server" else "Nothing to resume", 48.sp, weight = FontWeight.ExtraBold)
+            Label(
+                if (offline) "Your shows will be back when this TV can reach it. Check that Tailscale is connected." else "Start something in ShaddaiTV and it appears here.",
+                18.sp,
+                Modifier.padding(top = 10.dp),
+                weight = FontWeight.Medium,
                 color = Fg2,
-                modifier = Modifier.padding(top = 10.dp),
+                maxLines = 2,
+                lineHeight = 26.sp,
             )
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.padding(top = 20.dp)) {
+                val tailscale = remember { tailscaleIntent(context) }
+                if (offline && tailscale != null) {
+                    PillButton(stringResource(R.string.open_tailscale), { actions.launch(tailscale) }, onFocus, Modifier.focusRequester(button))
+                    PillButton(stringResource(R.string.try_again), actions.refresh, onFocus)
+                } else {
+                    PillButton(stringResource(R.string.try_again), actions.refresh, onFocus, Modifier.focusRequester(button))
+                }
+            }
             return@Column
         }
-        Text(
-            item.title,
-            fontFamily = Manrope,
-            fontWeight = FontWeight.ExtraBold,
-            fontSize = 52.sp,
-            lineHeight = 54.sp,
-            color = Fg,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.padding(top = 20.dp),
-        )
-        Row(horizontalArrangement = Arrangement.spacedBy(16.dp), modifier = Modifier.padding(top = 12.dp)) {
-            item.episodeLine?.let { Text(it, fontFamily = Manrope, fontWeight = FontWeight.SemiBold, fontSize = 17.sp, color = Fg2) }
-            item.episodeTitle?.let { Text(it, fontFamily = Manrope, fontWeight = FontWeight.SemiBold, fontSize = 17.sp, color = Fg2, maxLines = 1) }
-            item.minutesLeft?.let { Text("$it min left", fontFamily = Manrope, fontWeight = FontWeight.SemiBold, fontSize = 17.sp, color = BlueLight) }
+        Label(stringResource(if (item.isNew) R.string.new_in_library else R.string.continue_watching), 16.sp, color = BlueLight)
+        Label(item.title, 56.sp, Modifier.padding(top = 6.dp), weight = FontWeight.ExtraBold, maxLines = 2, lineHeight = 60.sp)
+        Row(horizontalArrangement = Arrangement.spacedBy(16.dp), modifier = Modifier.padding(top = 10.dp)) {
+            item.episodeLine?.let { Label(it, 17.sp, weight = FontWeight.SemiBold) }
+            item.minutesLeft?.takeIf { !item.isNew }?.let { Label("$it min left", 17.sp, weight = FontWeight.SemiBold) }
+            item.episodeTitle?.let { Label(it, 17.sp, weight = FontWeight.SemiBold, color = Fg2) }
         }
-        item.overview?.let {
-            Text(
-                it,
-                fontFamily = Manrope,
-                fontWeight = FontWeight.Medium,
-                fontSize = 16.sp,
-                lineHeight = 23.sp,
-                color = Fg2,
-                maxLines = 3,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.padding(top = 10.dp).widthIn(max = 520.dp),
-            )
-        }
-        Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.padding(top = 18.dp)) {
-            PillButton(stringResource(R.string.resume), solid = true, onClick = onResume, onFocus = onFocus, icon = R.drawable.ic_play)
-            PillButton(stringResource(R.string.episodes), solid = false, onClick = onEpisodes, onFocus = onFocus)
+        item.overview?.let { Label(it, 16.sp, Modifier.padding(top = 8.dp).widthIn(max = 560.dp), weight = FontWeight.Medium, color = Fg2, maxLines = 2, lineHeight = 24.sp) }
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.padding(top = 20.dp)) {
+            if (item.isNew) {
+                PillButton(stringResource(R.string.open), { actions.launch(item.detailsIntent()) }, onFocus, Modifier.focusRequester(button))
+            } else {
+                PillButton(stringResource(R.string.resume), { actions.launch(item.resumeIntent()) }, onFocus, Modifier.focusRequester(button), R.drawable.ic_play)
+                PillButton(stringResource(R.string.go_to_page), { actions.launch(item.detailsIntent()) }, onFocus)
+            }
         }
     }
 }
 
 @Composable
-private fun AppShelf(
-    app: AppEntry,
+private fun AppShelf(app: AppEntry) {
+    Column {
+        Label(app.label, 64.sp, weight = FontWeight.ExtraBold, lineHeight = 70.sp)
+        Label("Press OK to open, or hold it for options", 17.sp, Modifier.padding(top = 6.dp, bottom = 4.dp), weight = FontWeight.SemiBold, color = Fg2)
+    }
+}
+
+@Composable
+private fun Dots(
+    count: Int,
+    current: Int,
     modifier: Modifier,
 ) {
-    Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(32.dp), modifier = modifier) {
-        Artwork(app, Modifier.width(384.dp).aspectRatio(16f / 9f).clip(RoundedCornerShape(18.dp)))
-        Text(app.label, fontFamily = Manrope, fontWeight = FontWeight.ExtraBold, fontSize = 50.sp, color = Fg, maxLines = 1, modifier = Modifier.padding(bottom = 10.dp))
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = modifier) {
+        repeat(count) { i -> Box(Modifier.size(8.dp).background(Fg.copy(alpha = if (i == current) 1f else .35f), Pill)) }
     }
 }
 
 @Composable
-private fun ContinueRow(
+private fun MediaRow(
+    title: String,
     items: List<ShelfItem>,
+    width: Dp,
+    aspect: Float,
     onFocus: (ShelfItem) -> Unit,
     onOpen: (ShelfItem) -> Unit,
-    modifier: Modifier,
+    onLongClick: ((ShelfItem) -> Unit)?,
 ) {
-    Column(modifier) {
-        Text(stringResource(R.string.continue_watching), fontFamily = Manrope, fontWeight = FontWeight.Bold, fontSize = 16.sp, color = Fg)
-        Row(horizontalArrangement = Arrangement.spacedBy(16.dp), modifier = Modifier.padding(top = 10.dp)) {
-            items.take(5).forEach { item ->
-                val still = rememberImage(item.stillUrl)
-                Card(
-                    onClick = { onOpen(item) },
-                    shape = CardDefaults.shape(TileShape),
-                    scale = CardDefaults.scale(focusedScale = 1.1f),
-                    border = CardDefaults.border(focusedBorder = Border(BorderStroke(2.dp, Fg), shape = TileShape)),
-                    glow = CardDefaults.glow(focusedGlow = Glow(elevationColor = Color.Black.copy(alpha = .6f), elevation = 18.dp)),
-                    colors = CardDefaults.colors(containerColor = Ink2),
-                    modifier = Modifier.width(203.dp).aspectRatio(16f / 9f).onFocusChanged { if (it.isFocused) onFocus(item) },
-                ) {
-                    Box(Modifier.fillMaxSize()) {
-                        if (still != null) Image(still, null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
-                        item.progress?.let { p ->
+    if (items.isEmpty()) return
+    val first = remember { FocusRequester() }
+    Column(Modifier.padding(top = 28.dp)) {
+        Label(title, 24.sp, Modifier.padding(start = Gutter), weight = FontWeight.ExtraBold)
+        LazyRow(
+            horizontalArrangement = Arrangement.spacedBy(24.dp),
+            contentPadding = PaddingValues(horizontal = Gutter, vertical = 20.dp),
+            modifier = Modifier.focusRestorer(first),
+        ) {
+            itemsIndexed(items, key = { _, it -> it.itemId }) { i, item ->
+                var focused by remember { mutableStateOf(false) }
+                val art = rememberImage(item.stillUrl)
+                Column(Modifier.width(width)) {
+                    FocusCard(
+                        label = listOfNotNull(item.title, item.episodeLine).joinToString(", "),
+                        onClick = { onOpen(item) },
+                        onLongClick = onLongClick?.let { { it(item) } },
+                        onFocus = { onFocus(item) },
+                        onFocusState = { focused = it },
+                        modifier = Modifier.then(if (i == 0) Modifier.focusRequester(first) else Modifier).fillMaxWidth().aspectRatio(aspect),
+                    ) {
+                        if (art != null) Image(art, null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+                        item.progress?.takeIf { !item.isNew }?.let { p ->
                             Box(
                                 Modifier
                                     .align(Alignment.BottomCenter)
-                                    .padding(start = 10.dp, end = 10.dp, bottom = 9.dp)
+                                    .padding(start = 12.dp, end = 12.dp, bottom = 11.dp)
                                     .fillMaxWidth()
-                                    .height(4.dp)
-                                    .background(Color.White.copy(alpha = .3f), Pill),
-                            ) {
-                                Box(Modifier.fillMaxHeight().fillMaxWidth(p.coerceIn(0, 100) / 100f).background(Blue, Pill))
-                            }
+                                    .height(5.dp)
+                                    .background(Color.White.copy(alpha = .35f), Pill),
+                            ) { Box(Modifier.fillMaxHeight().fillMaxWidth(p.coerceIn(0, 100) / 100f).background(Fg, Pill)) }
                         }
                     }
+                    Label(item.title, 16.sp, Modifier.padding(top = 16.dp), color = if (focused) Fg else Fg2)
+                    item.episodeLine?.let { Label(it, 14.sp, weight = FontWeight.SemiBold, color = Fg2) }
                 }
             }
         }
@@ -430,14 +591,14 @@ private fun AllApps(
             onRefocused()
         }
     }
-    Column(Modifier.padding(start = Gutter, end = Gutter, top = 24.dp, bottom = 48.dp)) {
-        Text(stringResource(R.string.all_apps), fontFamily = Manrope, fontWeight = FontWeight.ExtraBold, fontSize = 28.sp, color = Fg)
+    Column(Modifier.padding(start = Gutter, end = Gutter, top = 20.dp, bottom = 48.dp)) {
+        Label(stringResource(R.string.all_apps), 24.sp, weight = FontWeight.ExtraBold)
         val lastRowStart = (apps.lastIndex / GRID_COLUMNS) * GRID_COLUMNS
         FlowRow(
             maxItemsInEachRow = GRID_COLUMNS,
-            horizontalArrangement = Arrangement.spacedBy(20.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
-            modifier = Modifier.padding(top = 16.dp),
+            horizontalArrangement = Arrangement.spacedBy(22.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+            modifier = Modifier.padding(top = 20.dp),
         ) {
             apps.forEachIndexed { n, app ->
                 val m =
@@ -451,9 +612,8 @@ private fun AllApps(
                     }
                 key(app.key) {
                     Tile(
-                        app,
+                        app = app,
                         width = 168.dp,
-                        showLabel = true,
                         onFocus = { onFocus(app) },
                         onClick = { onOpen(app) },
                         onLongClick = if (app.movable) ({ onLongClick(app) }) else null,
@@ -467,118 +627,19 @@ private fun AllApps(
 }
 
 @Composable
-private fun Tile(
-    app: AppEntry,
-    width: Dp,
-    showLabel: Boolean,
-    onFocus: () -> Unit,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-    onLongClick: (() -> Unit)? = null,
-    moving: Boolean = false,
-    // Focus rules (requesters, Down redirects) must sit on the card, which is the focus target
-    cardModifier: Modifier = Modifier,
-) {
-    var focused by remember { mutableStateOf(false) }
-    Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
-        Card(
-            onClick = onClick,
-            onLongClick = onLongClick,
-            shape = CardDefaults.shape(TileShape),
-            scale = CardDefaults.scale(focusedScale = if (moving) 1.18f else 1.1f),
-            border = CardDefaults.border(focusedBorder = Border(BorderStroke(if (moving) 5.dp else 2.dp, if (moving) BlueLight else Fg), shape = TileShape)),
-            glow = CardDefaults.glow(focusedGlow = Glow(elevationColor = Color.Black.copy(alpha = .6f), elevation = 18.dp)),
-            colors = CardDefaults.colors(containerColor = if (app.banner == null && app.icon == null) GlassFill else Ink2),
-            modifier =
-                cardModifier.width(width).aspectRatio(16f / 9f).onFocusChanged {
-                    focused = it.isFocused
-                    if (it.isFocused) onFocus()
-                },
-        ) {
-            Artwork(app, Modifier.fillMaxSize())
-        }
-        if (showLabel) {
-            Text(
-                app.label,
-                fontFamily = Manrope,
-                fontWeight = FontWeight.Bold,
-                fontSize = 15.sp,
-                color = Fg,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.padding(top = 10.dp).width(width).alpha(if (focused) 1f else 0f),
-                textAlign = TextAlign.Center,
-            )
-        }
-    }
-}
-
-/** App banner, its icon on ink, or its name on glass when it has neither. */
-@Composable
-private fun Artwork(
-    app: AppEntry,
-    modifier: Modifier,
-) {
-    Box(modifier, contentAlignment = Alignment.Center) {
-        when {
-            app.banner != null -> Image(app.banner, null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
-            app.icon != null -> Image(app.icon, null, modifier = Modifier.size(48.dp))
-            else ->
-                Text(
-                    app.label,
-                    fontFamily = Manrope,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 15.sp,
-                    color = Fg,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier.padding(10.dp),
-                )
-        }
-    }
-}
-
-@Composable
-private fun PillButton(
-    text: String,
-    solid: Boolean,
-    onClick: () -> Unit,
-    onFocus: () -> Unit,
-    icon: Int? = null,
-) {
-    Surface(
-        onClick = onClick,
-        shape = ClickableSurfaceDefaults.shape(Pill),
-        scale = ClickableSurfaceDefaults.scale(focusedScale = 1.07f),
-        colors =
-            ClickableSurfaceDefaults.colors(
-                containerColor = if (solid) Fg else GlassFill,
-                contentColor = if (solid) Ink0 else Fg,
-                focusedContainerColor = Fg,
-                focusedContentColor = Ink0,
-            ),
-        border = ClickableSurfaceDefaults.border(border = if (solid) Border.None else Border(BorderStroke(1.dp, GlassEdge), shape = Pill)),
-        modifier = Modifier.height(46.dp).onFocusChanged { if (it.isFocused) onFocus() },
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 24.dp).fillMaxHeight()) {
-            if (icon != null) {
-                Icon(painterResource(icon), null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(10.dp))
-            }
-            Text(text, fontFamily = Manrope, fontWeight = FontWeight.Bold, fontSize = 17.sp)
-        }
-    }
-}
-
-@Composable
 private fun Widgets(
-    weather: List<CityWeather>,
+    state: HomeState,
     notes: List<Note>,
     nowPlaying: NowPlaying?,
     onToggle: (Panel) -> Unit,
     onFocus: () -> Unit,
     modifier: Modifier,
 ) {
-    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = modifier.onFocusChanged { if (it.hasFocus) onFocus() }) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        modifier = modifier.onFocusChanged { if (it.hasFocus) onFocus() },
+    ) {
         nowPlaying?.let { np ->
             WidgetPill(onClick = np.toggle) {
                 Icon(painterResource(if (np.playing) R.drawable.ic_pause else R.drawable.ic_play), if (np.playing) "Pause" else "Play", modifier = Modifier.size(18.dp))
@@ -594,15 +655,15 @@ private fun Widgets(
                 )
             }
         }
-        if (weather.isNotEmpty()) {
+        if (state.weather.isNotEmpty()) {
             WidgetPill(onClick = { onToggle(Panel.Weather) }) {
-                weather.forEachIndexed { i, w ->
+                state.weather.forEachIndexed { i, w ->
                     if (i > 0) Spacer(Modifier.width(14.dp))
-                    Icon(painterResource(weatherIcon(w.code)), null, modifier = Modifier.size(20.dp))
+                    Icon(painterResource(weatherIcon(w.code)), weatherText(w.code), modifier = Modifier.size(20.dp))
                     Spacer(Modifier.width(6.dp))
-                    WidgetText("${w.temp}°", 19.sp, FontWeight.Bold)
+                    Text("${w.temp}°", fontFamily = Manrope, fontWeight = FontWeight.Bold, fontSize = 18.sp)
                     Spacer(Modifier.width(5.dp))
-                    WidgetText(w.city, 15.sp, FontWeight.Medium)
+                    Text(w.city, fontFamily = Manrope, fontWeight = FontWeight.Medium, fontSize = 15.sp)
                 }
             }
         }
@@ -610,23 +671,16 @@ private fun Widgets(
             Icon(painterResource(R.drawable.ic_bell_simple), stringResource(R.string.notifications), modifier = Modifier.size(20.dp))
             if (notes.isNotEmpty()) {
                 Spacer(Modifier.width(8.dp))
-                WidgetText(notes.size.toString(), 16.sp, FontWeight.ExtraBold)
+                Text(notes.size.toString(), fontFamily = Manrope, fontWeight = FontWeight.ExtraBold, fontSize = 16.sp)
             }
         }
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.height(40.dp).background(GlassFill, Pill).border(1.dp, GlassEdge, Pill).padding(horizontal = 18.dp),
-        ) {
-            val context = LocalContext.current
-            val now by produceState(Date()) {
-                while (true) {
-                    value = Date()
-                    delay(10_000)
-                }
-            }
-            Text(DateFormat.getTimeFormat(context).format(now), fontFamily = Manrope, fontWeight = FontWeight.Bold, fontSize = 19.sp, color = Fg)
-            Spacer(Modifier.width(8.dp))
-            Text(DateFormat.format("EEE d MMM", now).toString(), fontFamily = Manrope, fontWeight = FontWeight.Medium, fontSize = 15.sp, color = Fg2)
+        WidgetPill(onClick = { onToggle(Panel.Controls) }) {
+            Icon(painterResource(R.drawable.ic_sliders), stringResource(R.string.control_centre), modifier = Modifier.size(20.dp))
+        }
+        val now by rememberClock()
+        Column(horizontalAlignment = Alignment.End, modifier = Modifier.padding(start = 10.dp)) {
+            Label(DateFormat.getTimeFormat(LocalContext.current).format(now), 22.sp, weight = FontWeight.ExtraBold, lineHeight = 24.sp)
+            Label(DateFormat.format("EEE d MMM", now).toString(), 13.sp, weight = FontWeight.SemiBold, color = Fg2, lineHeight = 16.sp)
         }
     }
 }
@@ -639,103 +693,11 @@ private fun WidgetPill(
     Surface(
         onClick = onClick,
         shape = ClickableSurfaceDefaults.shape(Pill),
-        scale = ClickableSurfaceDefaults.scale(focusedScale = 1.07f),
-        colors =
-            ClickableSurfaceDefaults.colors(
-                containerColor = GlassFill,
-                contentColor = Fg,
-                focusedContainerColor = Fg,
-                focusedContentColor = Ink0,
-            ),
-        border = ClickableSurfaceDefaults.border(border = Border(BorderStroke(1.dp, GlassEdge), shape = Pill)),
-        modifier = Modifier.height(40.dp),
+        scale = ClickableSurfaceDefaults.scale(focusedScale = 1.08f),
+        colors = glassColors(),
+        border = glassBorder(Pill),
+        modifier = Modifier.height(42.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 16.dp).fillMaxHeight()) { content() }
     }
-}
-
-@Composable
-private fun WidgetText(
-    text: String,
-    size: TextUnit,
-    weight: FontWeight,
-) = Text(text, fontFamily = Manrope, fontWeight = weight, fontSize = size)
-
-@Composable
-private fun PanelBox(
-    title: String,
-    modifier: Modifier,
-    content: @Composable () -> Unit,
-) {
-    // Panels hold reading text, so the glass is denser than the pills
-    Column(
-        modifier
-            .width(470.dp)
-            .background(Ink0.copy(alpha = .9f), RoundedCornerShape(22.dp))
-            .border(1.dp, GlassEdge, RoundedCornerShape(22.dp))
-            .padding(22.dp),
-    ) {
-        Text(title, fontFamily = Manrope, fontWeight = FontWeight.ExtraBold, fontSize = 22.sp, color = Fg)
-        Spacer(Modifier.height(12.dp))
-        content()
-    }
-}
-
-@Composable
-private fun WeatherPanel(
-    weather: List<CityWeather>,
-    modifier: Modifier,
-) {
-    PanelBox(stringResource(R.string.weather), modifier) {
-        weather.forEach { w ->
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 8.dp)) {
-                Column(Modifier.width(132.dp)) {
-                    Text(w.city, fontFamily = Manrope, fontWeight = FontWeight.Bold, fontSize = 17.sp, color = Fg)
-                    Text("${w.temp}°  ${weatherText(w.code)}", fontFamily = Manrope, fontWeight = FontWeight.Medium, fontSize = 13.sp, color = Fg2, maxLines = 1)
-                }
-                w.days.forEach { d ->
-                    Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.width(58.dp)) {
-                        Text(d.weekday, fontFamily = Manrope, fontWeight = FontWeight.SemiBold, fontSize = 12.sp, color = Fg2)
-                        Icon(painterResource(weatherIcon(d.code)), null, tint = Fg, modifier = Modifier.size(18.dp).padding(vertical = 1.dp))
-                        Text("${d.max}° ${d.min}°", fontFamily = Manrope, fontWeight = FontWeight.SemiBold, fontSize = 12.sp, color = Fg)
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun NotesPanel(
-    notes: List<Note>,
-    modifier: Modifier,
-) {
-    PanelBox(stringResource(R.string.notifications), modifier) {
-        if (notes.isEmpty()) {
-            Text(stringResource(R.string.no_notifications), fontFamily = Manrope, fontWeight = FontWeight.Medium, fontSize = 16.sp, color = Fg2)
-        }
-        notes.take(6).forEach { n ->
-            Column(Modifier.padding(vertical = 7.dp)) {
-                Text(n.title, fontFamily = Manrope, fontWeight = FontWeight.Bold, fontSize = 16.sp, color = Fg, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(
-                    listOfNotNull(n.app, n.text).joinToString(": "),
-                    fontFamily = Manrope,
-                    fontWeight = FontWeight.Medium,
-                    fontSize = 13.sp,
-                    color = Fg2,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
-    }
-}
-
-/** Loads artwork off the main thread; null until it arrives or if it fails. */
-@Composable
-private fun rememberImage(url: String?): ImageBitmap? {
-    val image by produceState<ImageBitmap?>(null, url) {
-        value = url?.let { withContext(Dispatchers.IO) { loadImage(it)?.asImageBitmap() } }
-    }
-    return image
 }
